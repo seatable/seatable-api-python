@@ -92,8 +92,13 @@ class SeaTableAPI(object):
     def _auth(self, workspace_id, dtable_name, dtable_uuid, access_token, dtable_server_url, dtable_db_url, use_api_gateway, with_socket_io=False):
         self.jwt_exp = datetime.now() + timedelta(days=3)
 
-        self.dtable_server_url = parse_server_url(dtable_server_url)
-        self.dtable_db_url = parse_server_url(dtable_db_url)
+        # Keep a server-resolved dtable_server_url when one is provided (the
+        # API-token auth() path), otherwise leave it unset and let the
+        # api-gateway branch below derive it (the get_base() path).
+        if dtable_server_url:
+            self.dtable_server_url = parse_server_url(dtable_server_url)
+        if dtable_db_url:
+            self.dtable_db_url = parse_server_url(dtable_db_url)
 
         self.jwt_token = access_token
         self.headers = parse_headers(self.jwt_token)
@@ -111,7 +116,10 @@ class SeaTableAPI(object):
                 headers=self.headers,
                 dtable_uuid=self.dtable_uuid
             )
-            self.dtable_server_url = parse_server_url(self.server_url + '/api-gateway')
+            # Fall back to deriving the gateway URL only when the caller did
+            # not already provide a server-resolved dtable_server_url.
+            if not self.dtable_server_url:
+                self.dtable_server_url = parse_server_url(self.server_url + '/api-gateway')
 
         self.is_authed = True
 
@@ -1360,13 +1368,6 @@ class Account(object):
     def _get_copy_dtable_url(self):
         return '%s/api/v2.1/dtable-copy/' % (self.server_url,)
 
-    def _get_temp_api_token_url(self, workspace_id, name):
-        return '%(server_url)s/api/v2.1/workspace/%(workspace_id)s/dtable/%(name)s/temp-api-token/' % {
-            'server_url': self.server_url,
-            'workspace_id': workspace_id,
-            'name': name
-        }
-
     def _get_base_access_token_url(self, workspace_id, name):
         return '%(server_url)s/api/v2.1/workspace/%(workspace_id)s/dtable/%(name)s/access-token/' % {
             'server_url': self.server_url,
@@ -1433,18 +1434,24 @@ class Account(object):
         response = requests.get(self._get_base_access_token_url(workspace_id, base_name),
                                 headers=self.token_headers,
                                 timeout=self.timeout)
-        resp_json = response.json()
-        access_token = resp_json['access_token']
-        dtable_uuid = resp_json['dtable_uuid']
+        data = parse_response(response)
+        access_token = data['access_token']
+        dtable_uuid = data['dtable_uuid']
+
+        # The /access-token/ endpoint only returns access_token + dtable_uuid
+        # (no dtable_server / use_api_gateway), so get_base always goes through
+        # the api-gateway. The access token is injected into the base's headers
+        # directly by _auth below, so the API-token ``token`` stays empty and no
+        # second app-access-token exchange happens.
         base = SeaTableAPI('', self.server_url)
         base._auth(
             workspace_id,
             base_name,
             dtable_uuid,
             access_token,
-            '',
-            '',
-            True,
+            '',        # dtable_server_url: derived in _auth from server_url + '/api-gateway'
+            '',        # dtable_db_url: unused on the api-gateway path
+            True,      # use_api_gateway
             with_socket_io=with_socket_io
         )
         return base
