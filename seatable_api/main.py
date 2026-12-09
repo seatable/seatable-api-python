@@ -238,12 +238,34 @@ class SeaTableAPI(object):
             'token': token
         }
 
+    def _app_headers(self):
+        # seatable app endpoints: legacy seatable authenticates via the
+        # script api token (self.token); newer seatable accepts the access
+        # token (self.headers).
+        return parse_headers(self.token) if self.token else self.headers
+
+    def _app_endpoint_accepts_access_token(self):
+        # Probe whether seatable's app endpoints accept the access token by
+        # calling a read-only one (custom asset dir listing) with it. Older
+        # seatable returns 403 there because it only recognises the script
+        # api token / API token.
+        try:
+            response = requests.get(
+                self._app_custom_asset_dir_url(),
+                params={'path': '/'},
+                headers=self.headers,
+                timeout=self.timeout,
+            )
+        except Exception:
+            return False
+        return response.status_code < 400
+
     def _get_account_detail(self, account_name):
         url = self._third_party_accounts_url()
         params = {
             'account_name': account_name
         }
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
 
         data = parse_response(response)
@@ -625,7 +647,7 @@ class SeaTableAPI(object):
         """
         url = self._app_download_link_url()
         params = {'path': path}
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
         data = parse_response(response)
         return data.get('download_link')
@@ -636,7 +658,7 @@ class SeaTableAPI(object):
         :return: dict
         """
         url = self._app_upload_link_url()
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, headers=headers, timeout=self.timeout)
         data = parse_response(response)
         return data
@@ -1255,7 +1277,7 @@ class SeaTableAPI(object):
         """
         url = self._app_custom_download_link_url()
         params = {'path': path}
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
         data = parse_response(response)
         return data.get('download_link')
@@ -1264,7 +1286,7 @@ class SeaTableAPI(object):
     def get_custom_file_upload_link(self, path):
         url = self._app_custom_upload_link_url()
         params = {'path': path}
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
         data = parse_response(response)
         return data
@@ -1306,7 +1328,7 @@ class SeaTableAPI(object):
     def get_custom_file_info(self, path, name):
         url = self._app_custom_asset_file_url()
         params = {'path': path, 'name': name}
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
         data = parse_response(response)
         d = data['dirent']
@@ -1325,7 +1347,7 @@ class SeaTableAPI(object):
     def list_custom_assets(self, path):
         url = self._app_custom_asset_dir_url()
         params = {'path': path}
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
         data = parse_response(response)
         return data
@@ -1334,7 +1356,7 @@ class SeaTableAPI(object):
     def get_user_info(self, username):
         url = self._app_user_info_url()
         params = {'username': username}
-        headers = self.headers
+        headers = self._app_headers()
         response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
         data = parse_response(response)
         return data
@@ -1374,6 +1396,21 @@ class Account(object):
             'workspace_id': workspace_id,
             'name': name
         }
+
+    def _get_temp_api_token_url(self, workspace_id, name):
+        # Legacy fallback: older seatable only accepts the script api token on
+        # its app endpoints. This endpoint is deprecated and will be removed.
+        return '%(server_url)s/api/v2.1/workspace/%(workspace_id)s/dtable/%(name)s/temp-api-token/' % {
+            'server_url': self.server_url,
+            'workspace_id': workspace_id,
+            'name': name
+        }
+
+    def _get_legacy_temp_api_token(self, workspace_id, base_name):
+        response = requests.get(self._get_temp_api_token_url(workspace_id, base_name),
+                                headers=self.token_headers,
+                                timeout=self.timeout)
+        return parse_response(response).get('api_token')
 
     @property
     def token_headers(self):
@@ -1454,4 +1491,10 @@ class Account(object):
             True,      # use_api_gateway
             with_socket_io=with_socket_io
         )
+
+        # Detect whether seatable accepts the access token on its app endpoints
+        # (asset / third-party-account / user-info). Older seatable does not, so
+        # fall back to the deprecated script api token for those endpoints.
+        if not base._app_endpoint_accepts_access_token():
+            base.token = self._get_legacy_temp_api_token(workspace_id, base_name)
         return base
