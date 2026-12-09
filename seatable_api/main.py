@@ -246,9 +246,13 @@ class SeaTableAPI(object):
 
     def _app_endpoint_accepts_access_token(self):
         # Probe whether seatable's app endpoints accept the access token by
-        # calling a read-only one (custom asset dir listing) with it. Older
-        # seatable returns 403 there because it only recognises the script
-        # api token / API token.
+        # calling a read-only one (custom asset dir listing) with it. Only a
+        # definitive 403 (older seatable, which only recognises the script api
+        # token / API token) counts as "does not accept". Transient errors
+        # (429 / 5xx / timeout) are ambiguous and must NOT trigger the legacy
+        # fallback: on a new seatable without SEATABLE_FAAS_AUTH_TOKEN the
+        # deprecated /temp-api-token/ endpoint returns 500 by design, which
+        # would otherwise break a working get_base().
         try:
             response = requests.get(
                 self._app_custom_asset_dir_url(),
@@ -257,8 +261,8 @@ class SeaTableAPI(object):
                 timeout=self.timeout,
             )
         except Exception:
-            return False
-        return response.status_code < 400
+            return True
+        return response.status_code != 403
 
     def _get_account_detail(self, account_name):
         url = self._third_party_accounts_url()
@@ -1496,5 +1500,11 @@ class Account(object):
         # (asset / third-party-account / user-info). Older seatable does not, so
         # fall back to the deprecated script api token for those endpoints.
         if not base._app_endpoint_accepts_access_token():
-            base.token = self._get_legacy_temp_api_token(workspace_id, base_name)
+            try:
+                base.token = self._get_legacy_temp_api_token(workspace_id, base_name)
+            except Exception:
+                # Keep the access token: a failing fallback must not break an
+                # otherwise usable get_base(). Endpoints will then fail loudly
+                # if the access token is genuinely unsupported.
+                base.token = ''
         return base
