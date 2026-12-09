@@ -9,7 +9,7 @@ from uuid import UUID
 import requests
 
 from seatable_api.api_gateway import APIGateway
-from seatable_api.exception import AuthExpiredError, BaseUnauthError
+from seatable_api.exception import AuthExpiredError, BaseUnauthError, BaseInitError
 from seatable_api.message import get_sender_by_account
 from .constants import ROW_FILTER_KEYS, ColumnTypes
 from .constants import RENAME_COLUMN, RESIZE_COLUMN, FREEZE_COLUMN, MOVE_COLUMN, MODIFY_COLUMN_TYPE, DELETE_COLUMN
@@ -244,15 +244,18 @@ class SeaTableAPI(object):
         # token (self.headers).
         return parse_headers(self.token) if self.token else self.headers
 
-    def _app_endpoint_accepts_access_token(self):
+    def _probe_app_endpoint(self):
         # Probe whether seatable's app endpoints accept the access token by
-        # calling a read-only one (custom asset dir listing) with it. Only a
-        # definitive 403 (older seatable, which only recognises the script api
-        # token / API token) counts as "does not accept". Transient errors
-        # (429 / 5xx / timeout) are ambiguous and must NOT trigger the legacy
-        # fallback: on a new seatable without SEATABLE_FAAS_AUTH_TOKEN the
-        # deprecated /temp-api-token/ endpoint returns 500 by design, which
-        # would otherwise break a working get_base().
+        # calling a read-only one (custom asset dir listing) with it.
+        #
+        #   'ok'            - 200: the access token is accepted (new seatable).
+        #   'rejected'      - 403: the access token is rejected (older seatable,
+        #                     which only recognises the script api token / API
+        #                     token).
+        #   'indeterminate' - any other status / exception: cannot tell (429 /
+        #                     5xx / timeout). Must not be treated as either, so
+        #                     get_base() retries instead of committing to a
+        #                     possibly-unusable credential.
         try:
             response = requests.get(
                 self._app_custom_asset_dir_url(),
@@ -261,8 +264,12 @@ class SeaTableAPI(object):
                 timeout=self.timeout,
             )
         except Exception:
-            return True
-        return response.status_code != 403
+            return 'indeterminate'
+        if response.status_code == 403:
+            return 'rejected'
+        if response.status_code < 400:
+            return 'ok'
+        return 'indeterminate'
 
     def _get_account_detail(self, account_name):
         url = self._third_party_accounts_url()
@@ -1496,15 +1503,24 @@ class Account(object):
             with_socket_io=with_socket_io
         )
 
-        # Detect whether seatable accepts the access token on its app endpoints
-        # (asset / third-party-account / user-info). Older seatable does not, so
-        # fall back to the deprecated script api token for those endpoints.
-        if not base._app_endpoint_accepts_access_token():
+        # Resolve a working credential for the app endpoints (asset /
+        # third-party-account / user-info). The access token works on newer
+        # seatable; older seatable needs the deprecated script api token. When
+        # the probe is indeterminate or the legacy token cannot be fetched, fail
+        # with a retryable error instead of returning a base that has no usable
+        # credential (which would be stuck using a rejected access token).
+        probe = base._probe_app_endpoint()
+        if probe == 'rejected':
             try:
                 base.token = self._get_legacy_temp_api_token(workspace_id, base_name)
-            except Exception:
-                # Keep the access token: a failing fallback must not break an
-                # otherwise usable get_base(). Endpoints will then fail loudly
-                # if the access token is genuinely unsupported.
-                base.token = ''
+            except Exception as exc:
+                raise BaseInitError(
+                    'Could not fetch the legacy script api token for base %r; '
+                    'retry get_base()' % base_name
+                ) from exc
+        elif probe == 'indeterminate':
+            raise BaseInitError(
+                'Cannot determine whether the server accepts the access token '
+                'for base %r; retry get_base()' % base_name
+            )
         return base
